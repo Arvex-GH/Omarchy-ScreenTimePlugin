@@ -1,0 +1,7 @@
+[Unit]
+Description=Screen Time lock guard
+Documentation=https://github.com/Arvex-GH/Omarchy-ScreenTimePlugin
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarchy-screentime-lock guard

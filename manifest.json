@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "arvex.screentime",
+  "name": "Screen Time",
+  "version": "1.0.0",
+  "author": "Arvex-GH",
+  "description": "Counts the time spent at the screen each day, breaks it down by app, and reminds you every half hour how much of your daily goal is left.",
+  "kinds": ["service", "bar-widget", "overlay"],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml",
+    "overlay": "Window.qml"
+  },
+  "barWidget": {
+    "displayName": "Screen Time",
+    "description": "Today's screen time, with a daily goal and a per-app breakdown.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
