@@ -1,0 +1,3 @@
+# Scratch clones and caches kept beside the plugin while working on it.
+# `omarchy plugin validate` rejects a plugin folder that contains a symlink.
+/.cache/

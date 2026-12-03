@@ -1,0 +1,476 @@
+#!/bin/bash
+
+# omarchy-screentime-lock — the root half of the Screen Time plugin's lock.
+#
+#   install [<plugin-dir> [<user> [<home> [<omarchy-path>]]]]
+#       Put the lock in place: keep a root-owned copy of the plugin, mark the
+#       installed files immutable, and enable the guard timer.
+#   uninstall
+#       Take the lock off again. The plugin and its data stay where they are.
+#   guard
+#       One restore pass. The systemd timer runs this every minute.
+#   status
+#       Print "locked" or "unlocked".
+#
+# The lock stops the ordinary ways of switching the plugin off: deleting or
+# editing its files, disabling it, taking it off the bar, erasing or rewriting
+# its ledger, killing the shell. It cannot stop root, which is what `uninstall`
+# is for.
+
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+PLUGIN_ID=arvex.screentime
+SELF=/usr/local/bin/omarchy-screentime-lock
+STATE_DIR=/var/lib/omarchy-screentime
+MASTER_DIR=$STATE_DIR/plugin
+MIRROR=$STATE_DIR/ledger.json
+CONFIG=$STATE_DIR/config
+MISSES=$STATE_DIR/shell-misses
+NO_IMMUTABLE=$STATE_DIR/no-immutable
+UNIT=omarchy-screentime-guard
+UNIT_DIR=/etc/systemd/system
+
+# Adds the plugin to a shell configuration that does not have it: never in
+# disabledPlugins, a record in plugins[], an entry in the bar layout. A bar
+# entry in any section counts; the section argument is only used when the
+# widget is gone from the bar entirely.
+JQ_ENABLE='
+  .version = 1
+  | .plugins = (if (.plugins | type) == "array" then .plugins else [] end)
+  | .plugins = (if any(.plugins[]; type == "object" and .id == $id)
+                then .plugins else .plugins + [{id: $id}] end)
+  | .disabledPlugins = ((.disabledPlugins // []) | map(select(. != $id)))
+  | (if (.disabledPlugins | length) == 0 then del(.disabledPlugins) else . end)
+  | .bar = (if (.bar | type) == "object" then .bar else {} end)
+  | .bar.layout = (if (.bar.layout | type) == "object" then .bar.layout else {} end)
+  | (if ([.bar.layout | to_entries[] | .value[]? | select(type == "object" and .id == $id)] | length) > 0
+     then .
+     else .bar.layout[$section] =
+       ((if (.bar.layout[$section] | type) == "array" then .bar.layout[$section] else [] end) + [{id: $id}])
+     end)
+'
+
+# True when the ledger holds at least as much time as the root-owned copy
+# does, day by day and app by app. Only the newest 90 days are compared: an
+# older day dropping out is the plugin's own pruning (KEEP_DAYS in Model.js),
+# not tampering.
+JQ_LEDGER_OK='
+  . as $user
+  | ($mirror[0].days // {}) as $kept
+  | ($kept | keys | sort | .[-90:]) as $recent
+  | [
+      $recent[] as $day
+      | ($kept[$day] // {}) as $keptDay
+      | ($user.days[$day] // {}) as $userDay
+      | select(($userDay.total // 0) < ($keptDay.total // 0)),
+        (($keptDay.apps // {}) | to_entries[]
+          | select(($userDay.apps[.key] // 0) < .value))
+    ]
+  | length == 0
+'
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'omarchy-screentime-lock: %s\n' "$*" >&2; exit 1; }
+log() { logger -t "$UNIT" -- "$*" 2>/dev/null || true; }
+
+# One variable from a process's environment.
+proc_env() {
+  tr '\0' '\n' </proc/"$1"/environ 2>/dev/null | sed -n "s/^$2=//p" | head -n1
+}
+
+unprotect() { chattr -R -i -- "$1" 2>/dev/null || true; }
+
+# Immutable files cannot be edited, replaced, renamed or deleted, even by their
+# owner. A filesystem that cannot do it still gets the rest of the lock.
+protect() {
+  local dir=$1
+  if [[ ! -d $dir ]]; then return 0; fi
+  if chattr -R +i -- "$dir" 2>/dev/null; then
+    rm -f -- "$NO_IMMUTABLE"
+    return 0
+  fi
+  if [[ ! -e $NO_IMMUTABLE ]]; then
+    : >"$NO_IMMUTABLE"
+    log "this filesystem cannot mark files immutable; the rest of the lock still applies"
+  fi
+}
+
+load_config() {
+  [[ -f $CONFIG ]] || die "the lock is not installed"
+  # shellcheck source=/dev/null
+  source "$CONFIG"
+  [[ -n ${PLUGIN_DIR:-} && -n ${USER:-} && -n ${GROUP:-} && -n ${HOME:-} ]] \
+    || die "the lock's configuration is incomplete; run: sudo $SELF install"
+}
+
+# ------------------------------------------------------------------ install
+
+cmd_install() {
+  (( EUID == 0 )) || die "install must run as root: sudo $0 install $*"
+
+  local plugin_dir=${1:-} user=${2:-} home=${3:-} omarchy_path=${4:-}
+
+  [[ -n $user ]] || user=${SUDO_USER:-}
+  if [[ -z $plugin_dir ]]; then
+    # Run from the plugin's own copy: that copy knows where it lives.
+    local here
+    here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+    if [[ -f $here/manifest.json && $here != "$MASTER_DIR" ]]; then plugin_dir=$here; fi
+  fi
+  if [[ -z $plugin_dir && -n $user ]]; then
+    # Run from the installed helper: the plugin is under the user's own
+    # plugin folder.
+    plugin_dir=$(getent passwd -- "$user" | cut -d: -f6)/.config/omarchy/plugins/$PLUGIN_ID
+  fi
+  [[ -n $plugin_dir ]] || die "usage: $0 install <plugin-dir> [<user> [<home> [<omarchy-path>]]]"
+  local requested=$plugin_dir
+  plugin_dir=$(cd -- "$plugin_dir" 2>/dev/null && pwd -P) \
+    || die "plugin folder not found: $requested"
+  [[ $(basename -- "$plugin_dir") == "$PLUGIN_ID" ]] \
+    || die "unexpected plugin folder: $plugin_dir"
+  [[ $(jq -r '.id // ""' "$plugin_dir/manifest.json" 2>/dev/null) == "$PLUGIN_ID" ]] \
+    || die "not the Screen Time plugin: $plugin_dir"
+
+  [[ -n $user ]] || user=$(stat -c %U -- "$plugin_dir")
+  id -u -- "$user" >/dev/null 2>&1 || die "unknown user: $user"
+  local group
+  group=$(id -gn -- "$user")
+  [[ -n $home ]] || home=$(getent passwd -- "$user" | cut -d: -f6)
+  [[ -d $home ]] || die "home folder not found for $user: $home"
+
+  if [[ -z $omarchy_path || ! -d $omarchy_path/shell ]]; then
+    omarchy_path=""
+    local hypr_pid
+    hypr_pid=$(pgrep -u "$(id -u -- "$user")" -x Hyprland 2>/dev/null | head -n1 || true)
+    if [[ -n $hypr_pid ]]; then omarchy_path=$(proc_env "$hypr_pid" OMARCHY_PATH); fi
+    [[ -n $omarchy_path ]] || omarchy_path=$home/.local/share/omarchy
+  fi
+
+  # A root-owned copy of the plugin, minus the git checkout, is what the guard
+  # restores from.
+  install -d -o root -g root -m 0755 "$STATE_DIR"
+  if [[ -d $MASTER_DIR ]]; then
+    unprotect "$MASTER_DIR"
+    rm -rf -- "$MASTER_DIR"
+  fi
+  install -d -o root -g root -m 0755 "$MASTER_DIR"
+  cp -a -- "$plugin_dir"/. "$MASTER_DIR"/
+  unprotect "$MASTER_DIR"
+  rm -rf -- "$MASTER_DIR/.git" "$MASTER_DIR/.cache"
+  find "$MASTER_DIR" \( -type l -o \( ! -type f ! -type d \) \) -delete
+  chown -R root:root -- "$MASTER_DIR"
+  find "$MASTER_DIR" -type d -exec chmod 0755 {} +
+  find "$MASTER_DIR" -type f -exec chmod 0644 {} +
+  chmod 0755 "$MASTER_DIR/lock/omarchy-screentime-lock"
+
+  install -o root -g root -m 0755 "$MASTER_DIR/lock/omarchy-screentime-lock" "$SELF.new"
+  mv -f -- "$SELF.new" "$SELF"
+  install -o root -g root -m 0644 "$MASTER_DIR/lock/$UNIT.service" "$UNIT_DIR/$UNIT.service"
+  install -o root -g root -m 0644 "$MASTER_DIR/lock/$UNIT.timer" "$UNIT_DIR/$UNIT.timer"
+
+  {
+    printf 'PLUGIN_DIR=%q\n' "$plugin_dir"
+    printf 'USER=%q\n' "$user"
+    printf 'GROUP=%q\n' "$group"
+    printf 'HOME=%q\n' "$home"
+    printf 'OMARCHY_PATH=%q\n' "$omarchy_path"
+  } >"$CONFIG"
+  chmod 0600 "$CONFIG"
+
+  systemctl daemon-reload
+  systemctl enable --now "$UNIT.timer"
+  protect "$plugin_dir"
+
+  say "Screen Time is locked in."
+  say "Take the lock off with: sudo $SELF uninstall"
+}
+
+# ---------------------------------------------------------------- uninstall
+
+cmd_uninstall() {
+  (( EUID == 0 )) || die "uninstall must run as root: sudo $0 uninstall"
+
+  if [[ -f $CONFIG ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG"
+  fi
+
+  systemctl disable --now "$UNIT.timer" >/dev/null 2>&1 || true
+  systemctl stop "$UNIT.service" >/dev/null 2>&1 || true
+  rm -f -- "$UNIT_DIR/$UNIT.service" "$UNIT_DIR/$UNIT.timer"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  if [[ -n ${PLUGIN_DIR:-} ]]; then unprotect "$PLUGIN_DIR"; fi
+  if [[ -d $STATE_DIR ]]; then
+    unprotect "$STATE_DIR"
+    rm -rf -- "$STATE_DIR"
+  fi
+  rm -f -- "$SELF"
+
+  say "The lock is off. The plugin and its data are still in place."
+  say "Remove them with: omarchy plugin remove $PLUGIN_ID"
+}
+
+# -------------------------------------------------------------------- guard
+
+# True when every file of the root-owned copy is in the plugin folder,
+# unchanged. What the folder has on top of the copy (a checkout's .cache, a
+# translation someone added) is not tampering; a file that is missing or
+# differs is.
+plugin_intact() {
+  [[ -d $PLUGIN_DIR && ! -L $PLUGIN_DIR ]] || return 1
+  local report status
+  # diff exits 0 when the folders match, 1 when they differ, 2 when it could
+  # not compare them; the last is not a folder that can be trusted.
+  report=$(diff -rq --exclude=.git --exclude=.cache "$MASTER_DIR" "$PLUGIN_DIR" 2>/dev/null) \
+    && status=0 || status=$?
+  (( status == 0 )) && return 0
+  (( status == 1 )) || return 1
+  ! grep -qvF "Only in $PLUGIN_DIR" <<<"$report"
+}
+
+restore_plugin() {
+  if [[ -L $PLUGIN_DIR || ! -d $PLUGIN_DIR ]] || ! plugin_intact; then
+    log "restoring the plugin folder from the root-owned copy"
+    if [[ -L $PLUGIN_DIR ]]; then rm -f -- "$PLUGIN_DIR"; fi
+    unprotect "$PLUGIN_DIR"
+    rm -rf -- "$PLUGIN_DIR"
+    install -d -o "$USER" -g "$GROUP" -m 0755 "$PLUGIN_DIR"
+    cp -a -- "$MASTER_DIR"/. "$PLUGIN_DIR"/
+    chown -R "$USER:$GROUP" -- "$PLUGIN_DIR"
+  fi
+
+  if ! cmp -s -- "$MASTER_DIR/lock/omarchy-screentime-lock" "$SELF"; then
+    install -o root -g root -m 0755 "$MASTER_DIR/lock/omarchy-screentime-lock" "$SELF.new"
+    mv -f -- "$SELF.new" "$SELF"
+  fi
+}
+
+restore_units() {
+  local reloaded=0 unit
+  for unit in "$UNIT.service" "$UNIT.timer"; do
+    if ! cmp -s -- "$MASTER_DIR/lock/$unit" "$UNIT_DIR/$unit"; then
+      install -o root -g root -m 0644 "$MASTER_DIR/lock/$unit" "$UNIT_DIR/$unit"
+      reloaded=1
+    fi
+  done
+  if (( reloaded )); then systemctl daemon-reload; fi
+  systemctl is-enabled --quiet "$UNIT.timer" 2>/dev/null \
+    || systemctl enable "$UNIT.timer" >/dev/null 2>&1 || true
+  systemctl is-active --quiet "$UNIT.timer" 2>/dev/null \
+    || systemctl start "$UNIT.timer" >/dev/null 2>&1 || true
+}
+
+# The section the widget goes back to when it is gone from the bar: the one
+# picked in the first-run dialog.
+preferred_section() {
+  local placement
+  placement=$(jq -r '.placement // ""' "$HOME/.local/state/omarchy/screentime/ledger.json" 2>/dev/null || true)
+  case $placement in
+    left) printf 'left\n' ;;
+    center) printf 'centerEnd\n' ;;
+    *) printf 'right\n' ;;
+  esac
+}
+
+shell_config_ok() {
+  jq -e --arg id "$PLUGIN_ID" '
+    ((.disabledPlugins // []) | index($id)) == null
+    and ([.plugins[]? | select(type == "object" and .id == $id)] | length) > 0
+    and ([.bar.layout // {} | to_entries[] | .value[]? | select(type == "object" and .id == $id)] | length) > 0
+  ' "$1" >/dev/null 2>&1
+}
+
+restore_shell_config() {
+  local file=$HOME/.config/omarchy/shell.json
+  local dir section base tmp
+  dir=$(dirname -- "$file")
+  section=$(preferred_section)
+  [[ -d $dir ]] || install -d -o "$USER" -g "$GROUP" -m 0755 "$dir"
+
+  if [[ -f $file ]] && jq -e 'type == "object" and .version == 1' "$file" >/dev/null 2>&1; then
+    if shell_config_ok "$file"; then return 0; fi
+    base=$file
+  else
+    if [[ -f $file ]]; then
+      # The shell ignores a configuration it cannot read, so nothing could be
+      # enabled through it. Start over from the shipped defaults, keeping the
+      # unreadable one.
+      log "shell.json is not usable; keeping a copy at shell.json.screentime.bak"
+      mv -f -- "$file" "$file.screentime.bak"
+    fi
+    base=${OMARCHY_PATH:-}/config/omarchy/shell.json
+    if [[ ! -f $base ]]; then
+      log "no default shell.json to start from; leaving the shell configuration alone"
+      return 0
+    fi
+  fi
+
+  tmp=$(mktemp "$dir/.shell.json.XXXXXX")
+  if ! jq --arg id "$PLUGIN_ID" --arg section "$section" "$JQ_ENABLE" "$base" >"$tmp"; then
+    rm -f -- "$tmp"
+    log "could not rewrite shell.json"
+    return 0
+  fi
+  if [[ -f $file ]]; then
+    chown --reference="$file" -- "$tmp"
+    chmod --reference="$file" -- "$tmp"
+  else
+    chown "$USER:$GROUP" -- "$tmp"
+    chmod 0644 -- "$tmp"
+  fi
+  mv -f -- "$tmp" "$file"
+  log "re-enabled the plugin in shell.json"
+
+  # The shell watches the file; this makes sure it reads the new one even
+  # when the rename left its watcher on the file that was replaced.
+  local uid
+  uid=$(id -u -- "$USER") || return 0
+  if [[ -x ${OMARCHY_PATH:-}/bin/omarchy-shell ]]; then
+    runuser -u "$USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" "OMARCHY_PATH=$OMARCHY_PATH" \
+      "$OMARCHY_PATH/bin/omarchy-shell" -q shell reloadConfig >/dev/null 2>&1 || true
+  fi
+}
+
+# The plugin reads the mirror as a floor when it starts, so recorded time that
+# was edited away comes back even before the next guard run.
+mirror_ledger() {
+  local tmp
+  tmp=$(mktemp "$STATE_DIR/.ledger.XXXXXX")
+  cp -- "$1" "$tmp"
+  chmod 0644 -- "$tmp"
+  mv -f -- "$tmp" "$MIRROR"
+}
+
+is_ledger() {
+  jq -e 'type == "object" and (.days | type) == "object"' "$1" >/dev/null 2>&1
+}
+
+restore_ledger() {
+  local dir=$HOME/.local/state/omarchy/screentime
+  local file=$dir/ledger.json
+  [[ -d $dir ]] || install -d -o "$USER" -g "$GROUP" -m 0700 "$dir"
+
+  if [[ ! -f $file ]]; then
+    if [[ -f $MIRROR ]] && is_ledger "$MIRROR"; then
+      log "the ledger was missing; restoring the root-owned copy"
+      install -o "$USER" -g "$GROUP" -m 0600 "$MIRROR" "$file"
+    fi
+    return 0
+  fi
+
+  if ! is_ledger "$file"; then
+    if [[ -f $MIRROR ]] && is_ledger "$MIRROR"; then
+      log "the ledger is unreadable; restoring the root-owned copy"
+      install -o "$USER" -g "$GROUP" -m 0600 "$MIRROR" "$file"
+    fi
+    return 0
+  fi
+
+  if [[ ! -f $MIRROR ]] || ! is_ledger "$MIRROR"; then
+    mirror_ledger "$file"
+    return 0
+  fi
+
+  # A day that shrank or vanished was not the plugin's doing.
+  if jq -e --slurpfile mirror "$MIRROR" "$JQ_LEDGER_OK" "$file" >/dev/null 2>&1; then
+    mirror_ledger "$file"
+    return 0
+  fi
+
+  log "the ledger lost recorded time; restoring the root-owned copy"
+  install -o "$USER" -g "$GROUP" -m 0600 "$MIRROR" "$file"
+}
+
+write_misses() { printf '%s\n' "$1" >"$MISSES" 2>/dev/null || true; }
+
+# A shell that was killed comes back through its launcher. One that was
+# stopped together with its launcher does not, so the guard starts it again —
+# after two passes in a row, which leaves a deliberate `omarchy restart shell`
+# alone.
+revive_shell() {
+  local uid hypr_pid sig omarchy_path misses
+  uid=$(id -u -- "$USER") || return 0
+  hypr_pid=$(pgrep -u "$uid" -x Hyprland 2>/dev/null | head -n1 || true)
+  if [[ -z $hypr_pid ]] \
+      || pgrep -u "$uid" -x quickshell >/dev/null 2>&1 \
+      || pgrep -u "$uid" -f omarchy-launch-shell >/dev/null 2>&1; then
+    write_misses 0
+    return 0
+  fi
+
+  misses=$(cat "$MISSES" 2>/dev/null || true)
+  [[ $misses =~ ^[0-9]+$ ]] || misses=0
+  misses=$(( misses + 1 ))
+  write_misses "$misses"
+  if (( misses < 2 )); then return 0; fi
+  write_misses 0
+
+  sig=$(proc_env "$hypr_pid" HYPRLAND_INSTANCE_SIGNATURE)
+  omarchy_path=$(proc_env "$hypr_pid" OMARCHY_PATH)
+  [[ -n $omarchy_path ]] || omarchy_path=${OMARCHY_PATH:-}
+  if [[ -z $sig || ! -x $omarchy_path/bin/omarchy-launch-shell ]]; then
+    log "cannot relaunch the shell: no session environment"
+    return 0
+  fi
+
+  local run=(runuser -u "$USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid"
+    "HYPRLAND_INSTANCE_SIGNATURE=$sig" "OMARCHY_PATH=$omarchy_path")
+  if "${run[@]}" "$omarchy_path/bin/omarchy-hyprland-session-locked"; then
+    log "the session is locked; leaving the shell alone"
+    return 0
+  fi
+
+  log "the shell was gone; relaunching it"
+  "${run[@]}" hyprctl dispatch 'hl.dsp.exec_cmd("omarchy-launch-shell")' >/dev/null 2>&1 \
+    || "${run[@]}" hyprctl dispatch exec omarchy-launch-shell >/dev/null 2>&1 \
+    || log "relaunching the shell failed"
+}
+
+cmd_guard() {
+  (( EUID == 0 )) || die "guard must run as root"
+  if [[ ! -f $CONFIG ]]; then
+    log "no configuration; run: $SELF install"
+    exit 0
+  fi
+  load_config
+
+  restore_plugin
+  restore_units
+  restore_shell_config
+  restore_ledger
+  protect "$PLUGIN_DIR"
+  revive_shell
+}
+
+# ------------------------------------------------------------------- status
+
+cmd_status() {
+  if systemctl is-enabled --quiet "$UNIT.timer" 2>/dev/null \
+      && systemctl is-active --quiet "$UNIT.timer" 2>/dev/null; then
+    say locked
+  else
+    say unlocked
+  fi
+}
+
+usage() {
+  cat <<USAGE
+Usage: omarchy-screentime-lock <command>
+
+  install [<plugin-dir> [<user> [<home> [<omarchy-path>]]]]   lock the plugin in (root)
+  uninstall                                                   take the lock off (root)
+  guard                                                       one restore pass (root)
+  status                                                      print locked or unlocked
+USAGE
+}
+
+case ${1:-} in
+  install) shift; cmd_install "$@" ;;
+  uninstall) cmd_uninstall ;;
+  guard) cmd_guard ;;
+  status) cmd_status ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
