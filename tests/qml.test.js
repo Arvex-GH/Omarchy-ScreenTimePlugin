@@ -135,13 +135,57 @@ test("the bar widget is a popup-card widget, the way the bar hosts one", () => {
     assert.ok(widget.includes(line), "BarWidget.qml is missing: " + line)
   }
   // The widget is handed a shell that can look up its own service, and only
-  // that; the lookup is live, so there is no timer polling for the tracker.
+  // that. The lookup is live, so nothing polls for the tracker; the one timer
+  // reads the ledger file, and only while the tracker is out of reach.
   assert.ok(widget.includes("root.bar?.shell?.serviceFor(Model.PLUGIN_ID)"),
     "BarWidget.qml does not look the tracker up through the bar's shell")
-  assert.ok(!/\bTimer\b/.test(widget), "BarWidget.qml polls with a Timer")
+  assert.strictEqual((widget.match(/\bTimer\b/g) || []).length, 1, "BarWidget.qml should have exactly one timer")
+  assert.ok(widget.includes("running: !root.linked"), "the fallback timer runs even with the tracker linked")
+  assert.ok(widget.includes("onTriggered: root.readLocalLedger()"), "the fallback timer does not read the ledger")
   for (const fn of ["function open()", "function close()", "property bool opened"]) {
     assert.ok(widget.includes(fn), "BarWidget.qml is missing: " + fn)
   }
+})
+
+test("the card works when the bar's shell has no tracker to give", () => {
+  const widget = read("BarWidget.qml")
+  const service = read("Service.qml")
+
+  // "Time by app" has three ways to open the breakdown, tried in order: the
+  // tracker, the bar's shell, then the shell's IPC command. Each is only tried
+  // when the one before it did not work.
+  const openApps = blockAt(widget, widget.indexOf("function openApps()"))
+  const steps = ["service.summon(\"apps\")", "shellSummon(\"apps\")", "summonProc.running = true"]
+  let at = -1
+  for (const step of steps) {
+    const next = openApps.indexOf(step)
+    assert.ok(next > at, "openApps() is missing, or runs out of order: " + step)
+    at = next
+  }
+  assert.ok(openApps.indexOf("close()") < openApps.indexOf(steps[0]), "the card stays open behind the breakdown")
+
+  // The goal stepper and the lock button go through the tracker when there is
+  // one and leave a numbered request for it when there is not.
+  for (const fn of ["nudgeGoal", "lockNow"]) {
+    const body = blockAt(widget, widget.indexOf("function " + fn + "("))
+    assert.ok(body.includes("service.") && body.includes("writeRequest("),
+      fn + "() does not fall back to a request file")
+  }
+  assert.ok(widget.includes("seq: Date.now() * 1000"), "a request carries no sequence number")
+
+  // ...and the tracker applies each request once.
+  assert.ok(service.includes("requestPath: dataDir + \"/request.json\""), "the tracker has no request file")
+  assert.ok(service.includes("function pollRequest()"), "the tracker never reads its request file")
+  assert.ok(blockAt(service, service.indexOf("function tick()")).includes("pollRequest()"),
+    "the tick does not check for requests")
+  const poll = blockAt(service, service.indexOf("function pollRequest()"))
+  for (const line of ["requestFile.reload()", "seq <= ledger.requestSeq", "setGoal(Number(request.goalSeconds))",
+    "request.installLock === true"]) {
+    assert.ok(poll.includes(line), "pollRequest() is missing: " + line)
+  }
+  // A file read every tick must be read on demand, not from a preload.
+  assert.ok(/id: requestFile[\s\S]*?preload: false[\s\S]*?blockAllReads: true/.test(service),
+    "requestFile is not set up to re-read on demand")
 })
 
 test("the manifest names files that exist", () => {

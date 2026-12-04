@@ -1,4 +1,6 @@
 import QtQuick
+import Quickshell
+import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -11,21 +13,63 @@ BarWidget {
   moduleName: Model.PLUGIN_ID
 
   // ---- the tracker ----------------------------------------------------------
-  // The bar gives a plugin widget a shell that can look up the plugin's own
-  // service and nothing else. The lookup is live, so a tracker that is created
-  // or replaced later shows up here without polling.
+  // The bar hands a plugin widget a shell that can look up the plugin's own
+  // service, and that lookup is live: a tracker that is created or replaced
+  // later shows up here without polling. A bar that is not the built-in one
+  // gets a facade without the lookup. When the tracker cannot be reached that
+  // way, the card falls back to the ledger file and leaves its requests in a
+  // file the tracker picks up, so it keeps working either way.
   readonly property var service: root.bar?.shell?.serviceFor(Model.PLUGIN_ID) || null
+  readonly property bool linked: service !== null
+
+  readonly property string home: Quickshell.env("HOME")
+  readonly property string dataDir: home + "/.local/state/omarchy/screentime"
+  readonly property string ledgerPath: dataDir + "/ledger.json"
+  readonly property string requestPath: dataDir + "/request.json"
+  readonly property string omarchyPath: Quickshell.env("OMARCHY_PATH")
+
+  // What the tracker last wrote, read directly. Only used while the tracker
+  // itself is out of reach.
+  property var localLedger: Model.emptyLedger()
+  property bool localLoaded: false
+  property string localRaw: ""
+  property int requestCount: 0
+
+  function readLocalLedger() {
+    var text = ""
+    try {
+      localLedgerFile.reload()
+      text = localLedgerFile.text() || ""
+    } catch (e) { text = "" }
+    if (text === localRaw) return
+    localRaw = text
+    var parsed = null
+    try { parsed = JSON.parse(text) } catch (e) { parsed = null }
+    localLedger = Model.normalizeLedger(parsed)
+    localLoaded = parsed !== null
+  }
+
+  onLinkedChanged: if (!linked) readLocalLedger()
+  Component.onCompleted: if (!linked) readLocalLedger()
 
   // ---- what the bar and the card show ---------------------------------------
   readonly property color fg: Commons.Color.popups.text
   readonly property string fontFamily: Style.font.family
 
-  readonly property string stateKey: service ? service.stateKey : "starting"
+  readonly property bool loaded: linked ? service.loaded === true : localLoaded
+  // Without the tracker there is no way to tell idle from counting, so a
+  // ledger that is being read stands for counting. "Starting" is reserved for
+  // the moment before there is anything to show.
+  readonly property string stateKey: linked ? String(service.stateKey || "starting")
+    : (localLoaded ? "counting" : "starting")
   readonly property bool paused: stateKey === "idle" || stateKey === "locked"
-  readonly property real todaySeconds: service ? service.todaySeconds : 0
-  readonly property int goalSeconds: service ? service.goalSeconds : Model.DEFAULT_GOAL_SECONDS
-  readonly property string label: service && service.loaded
-    ? Model.formatDuration(todaySeconds, fmt) : ""
+  readonly property real todaySeconds: {
+    if (linked) return service.todaySeconds
+    var day = localLedger.days[Model.dayKey(new Date())]
+    return day ? day.total : 0
+  }
+  readonly property int goalSeconds: linked ? service.goalSeconds : localLedger.goalSeconds
+  readonly property string label: loaded ? Model.formatDuration(todaySeconds, fmt) : ""
 
   readonly property real remainingSeconds: goalSeconds - todaySeconds
   readonly property string remainingText: {
@@ -39,14 +83,15 @@ BarWidget {
   readonly property real goalFraction: goalSeconds > 0 ? Math.min(1, todaySeconds / goalSeconds) : 0
 
   readonly property string lockText: {
-    switch (service ? service.lockState : "checking") {
+    if (!linked) return strings.t("lock.unknown")
+    switch (service.lockState) {
       case "locked": return strings.t("lock.locked")
       case "installing": return strings.t("lock.installing")
       case "checking": return strings.t("lock.checking")
       default: return strings.t("lock.unlocked")
     }
   }
-  readonly property bool lockActionVisible: service !== null && service.lockState === "unlocked"
+  readonly property bool lockActionVisible: linked && service.lockState === "unlocked"
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -63,16 +108,72 @@ BarWidget {
   function toggle() { popupOpen = !popupOpen }
 
   function nudgeGoal(steps) {
-    if (service) service.nudgeGoal(steps)
+    if (linked) { service.nudgeGoal(steps); return }
+    // Show the new goal now and let the tracker confirm it: the next click
+    // must build on this one, not on a ledger that is a poll behind.
+    var next = Model.normalizeLedger(localLedger)
+    next.goalSeconds = Model.clampGoal(next.goalSeconds + steps * Model.GOAL_STEP_SECONDS)
+    localLedger = next
+    writeRequest({ goalSeconds: next.goalSeconds })
+  }
+
+  function lockNow() {
+    if (linked) { service.installLock(); return }
+    writeRequest({ installLock: true })
+  }
+
+  // A request is a small JSON file the tracker applies on its next tick. The
+  // sequence number makes it apply once, and starts above anything an earlier
+  // session left behind so an old file is not applied again.
+  function writeRequest(fields) {
+    var request = ({ seq: Date.now() * 1000 + (requestCount++ % 1000) })
+    for (var key in fields) request[key] = fields[key]
+    requestFile.setText(JSON.stringify(request))
   }
 
   function openApps() {
     close()
-    if (service) service.summon("apps")
+    // The tracker asks the shell it was given. The bar's shell can do the same
+    // even where the tracker is not reachable, and the shell's own IPC command
+    // covers a widget that was handed neither.
+    var asked = linked && service.summon("apps") === true
+    if (!asked) asked = shellSummon("apps")
+    if (!asked && omarchyPath !== "") summonProc.running = true
   }
 
-  function lockNow() {
-    if (service) service.installLock()
+  function shellSummon(view) {
+    var api = root.bar?.shell
+    if (!api || typeof api.summon !== "function") return false
+    return api.summon(Model.PLUGIN_ID, JSON.stringify({ view: view })) === true
+  }
+
+  // ---- fallback to the files ------------------------------------------------
+  Timer {
+    interval: 2000
+    repeat: true
+    running: !root.linked
+    onTriggered: root.readLocalLedger()
+  }
+
+  FileView {
+    id: localLedgerFile
+    path: root.ledgerPath
+    preload: false
+    blockAllReads: true
+    printErrors: false
+  }
+
+  FileView {
+    id: requestFile
+    path: root.requestPath
+    atomicWrites: true
+    printErrors: false
+  }
+
+  Process {
+    id: summonProc
+    command: [root.omarchyPath + "/bin/omarchy-shell", "-q", "shell", "summon",
+      Model.PLUGIN_ID, JSON.stringify({ view: "apps" })]
   }
 
   // ---- bar ------------------------------------------------------------------

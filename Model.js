@@ -73,6 +73,10 @@ function emptyLedger() {
     goalSeconds: DEFAULT_GOAL_SECONDS,
     placement: "",
     setupDone: false,
+    // The newest request a bar widget left in request.json that was applied.
+    // Keeping it here means a request is applied once, and a file left over
+    // from a crash is not applied again after a restart.
+    requestSeq: 0,
     days: {}
   }
 }
@@ -90,6 +94,7 @@ function normalizeLedger(parsed) {
   var placement = String(parsed.placement || "")
   out.placement = Object.prototype.hasOwnProperty.call(SECTIONS, placement) ? placement : ""
   out.setupDone = parsed.setupDone === true
+  out.requestSeq = num(parsed.requestSeq, 0)
   var days = parsed.days
   if (!days || typeof days !== "object" || Array.isArray(days)) return out
   for (var key in days) {

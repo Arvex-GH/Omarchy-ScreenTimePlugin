@@ -5,8 +5,11 @@ at the screen each day, shows it on the bar, breaks it down by app, and
 reminds you every half hour how much of your daily goal is left. It locks
 itself in, so that switching it off takes an administrator command.
 
-> **Status:** written and statically checked, but not yet run on an Omarchy
-> desktop. See [What has and has not been checked](#what-has-and-has-not-been-checked).
+> **Status:** its author has not run it on an Omarchy desktop. It has been run
+> offline against a miniature of the Omarchy host, and two defects reported
+> from a real system are fixed in the current code (the card sat on
+> "Starting…" although the tracker was counting, and its "Time by app" button
+> did nothing). See [What has and has not been checked](#what-has-and-has-not-been-checked).
 
 ## What it does
 
@@ -15,6 +18,9 @@ itself in, so that switching it off takes an administrator command.
 - **Card** — click the widget for today's total against the goal, a stepper
   that sets the goal in 15-minute steps (15 min to 12 h, 2 h to start), a
   button that opens the per-app breakdown, and whether the lock is in place.
+  It reads the tracker through the shell the bar hands it; where the bar gives
+  no tracker, it reads the ledger file and leaves its requests for the tracker
+  in a file, so the card works either way.
 - **Per-app breakdown** — a window with each app's share of the day and the
   last 90 days to page through.
 - **Reminders** — a notification every half hour of counted time
@@ -105,7 +111,8 @@ into the plugin folder), then lock it again from the card.
 | `lock/omarchy-screentime-guard.{service,timer}` | The systemd units the helper installs |
 | `tests/` | Node tests for the model, the QML wiring and the helper |
 
-Data lives in `~/.local/state/omarchy/screentime/ledger.json`.
+Data lives in `~/.local/state/omarchy/screentime/`: `ledger.json` holds the
+ledger, and `request.json` the last request the card left for the tracker.
 
 ## Tests
 
@@ -127,10 +134,15 @@ Checked in the environment this was written in:
   singletons, `FileView`, `Process`, `IdleMonitor`, `Mpris`, `ToplevelManager`,
   `DesktopEntries`, `WlrLayershell`.
 - The model tests and the helper tests pass.
+- The three QML files load and run under Qt 6.12 against stand-ins for
+  Quickshell and the Omarchy host: the tracker counts, pauses for idle and for
+  a locked session, and writes its ledger; the card follows it; the breakdown
+  and the first-run dialog open; and the card keeps working when the bar's
+  shell has no tracker to give it. That harness is not part of this repository.
 
 Not checked, because that environment has no Omarchy desktop: the plugin has
-never been loaded by `omarchy-shell`, so its behaviour at runtime, its layout
-and its motion are untested. Before relying on it:
+never been loaded by `omarchy-shell`, so its behaviour on a real desktop, its
+layout and its motion are untested by its author. Before relying on it:
 
 ```bash
 omarchy plugin validate ~/.config/omarchy/plugins/arvex.screentime
