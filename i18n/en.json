@@ -24,6 +24,7 @@
   "lock.unlocked": "Not locked in",
   "lock.installing": "Locking in…",
   "lock.checking": "Checking the lock…",
+  "lock.unknown": "Lock status unavailable",
   "lock.action": "Lock",
   "setup.title": "Screen Time",
   "setup.prompt": "Where should the widget sit in the bar?",

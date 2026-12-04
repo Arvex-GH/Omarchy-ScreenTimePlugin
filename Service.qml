@@ -24,6 +24,9 @@ Item {
   readonly property string user: Quickshell.env("USER")
   readonly property string dataDir: home + "/.local/state/omarchy/screentime"
   readonly property string ledgerPath: dataDir + "/ledger.json"
+  // What a bar widget that was not handed a reference to this tracker leaves
+  // behind when the user changes the goal or asks for the lock.
+  readonly property string requestPath: dataDir + "/request.json"
   // The root guard's copy of the ledger, which the user cannot edit.
   readonly property string mirrorPath: "/var/lib/omarchy-screentime/ledger.json"
   readonly property string pluginDir: manifest && manifest.__sourceDir ? String(manifest.__sourceDir) : ""
@@ -47,8 +50,10 @@ Item {
   // own, and Omarchy's script reads it from the monitors.
   property bool sessionLocked: false
   property bool lockProbeBroken: false
+  property bool lockProbeSeen: false
   property double lastLockProbeMs: 0
   readonly property int lockProbeEveryMs: 15000
+  readonly property int lockProbeFirstMs: 5000
   readonly property bool locked: sessionLocked || (shell ? shell.sessionLocked === true : false)
 
   // Locked or asleep always pauses. No input for a minute pauses, unless
@@ -142,10 +147,15 @@ Item {
     var gap = now - lastTickMs
     lastTickMs = now
     mediaPlaying = anyPlayerPlaying()
+    pollRequest()
 
-    // A lock is rare and short-lived, so it is polled rather than watched.
-    if (!lockProbeBroken && !lockProbe.running && now - lastLockProbeMs >= lockProbeEveryMs) {
+    // A lock is rare and short-lived, so it is polled rather than watched. The
+    // first probe waits for the lock to be installed, so that the status does
+    // not flip to "unlocked" before the tracker has ever looked.
+    if (!lockProbeBroken && !lockProbe.running
+        && now - lastLockProbeMs >= (lockProbeSeen ? lockProbeEveryMs : lockProbeFirstMs)) {
       lastLockProbeMs = now
+      lockProbeSeen = true
       lockProbe.running = true
     }
 
@@ -252,6 +262,31 @@ Item {
     setGoal(ledger.goalSeconds + steps * Model.GOAL_STEP_SECONDS)
   }
 
+  // A bar widget usually reaches this tracker through the shell the bar hands
+  // it. A bar that is not the built-in one gets a service-less facade, and the
+  // widget then leaves its requests in a file instead. Each request carries a
+  // sequence number that is remembered in the ledger, so one is applied once
+  // and a file left behind by a crash is not applied again after a restart.
+  function pollRequest() {
+    var text = ""
+    try {
+      requestFile.reload()
+      text = requestFile.text() || ""
+    } catch (e) { return }
+    if (text === "") return
+    var request = null
+    try { request = JSON.parse(text) } catch (e) { return }
+    if (!request || typeof request !== "object" || Array.isArray(request)) return
+    var seq = Number(request.seq)
+    if (!isFinite(seq) || seq <= ledger.requestSeq) return
+    ledger.requestSeq = seq
+    dirty = true
+    if (request.goalSeconds !== undefined && request.goalSeconds !== null)
+      setGoal(Number(request.goalSeconds))
+    if (request.installLock === true) installLock()
+    flush()
+  }
+
   function shellCall(method, payload) {
     return [omarchyBin + "omarchy-shell", "shell", method, pluginId, JSON.stringify(payload)]
   }
@@ -287,8 +322,8 @@ Item {
   }
 
   function summon(view) {
-    if (!shell || typeof shell.summon !== "function") return
-    shell.summon(pluginId, JSON.stringify({ view: view }))
+    if (!shell || typeof shell.summon !== "function") return false
+    return shell.summon(pluginId, JSON.stringify({ view: view })) === true
   }
 
   // ---- lock -----------------------------------------------------------------
@@ -299,7 +334,7 @@ Item {
   }
 
   function installLock() {
-    if (lockState === "installing" || pluginDir === "") return
+    if (lockState === "installing" || lockState === "locked" || pluginDir === "") return
     lockState = "installing"
     // The helper is copied to a root-owned path first and run from there, so
     // nothing under the user's home is ever executed as root.
@@ -341,6 +376,16 @@ Item {
     id: mirrorFile
     path: root.mirrorPath
     blockLoading: true
+    printErrors: false
+  }
+
+  // Read on demand, in the tick: the file is small and nothing here is bound
+  // to its contents.
+  FileView {
+    id: requestFile
+    path: root.requestPath
+    preload: false
+    blockAllReads: true
     printErrors: false
   }
 

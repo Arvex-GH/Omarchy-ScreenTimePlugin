@@ -59,6 +59,7 @@ test("a fresh ledger starts at the two-hour goal", () => {
   assert.strictEqual(ledger.goalSeconds, 7200)
   assert.strictEqual(ledger.placement, "")
   assert.strictEqual(ledger.setupDone, false)
+  assert.strictEqual(ledger.requestSeq, 0)
   same(Object.keys(ledger.days), [])
 })
 
@@ -93,6 +94,11 @@ test("normalizeLedger survives anything on disk", () => {
     assert.strictEqual(typeof ledger.days, "object")
   }
   assert.strictEqual(Model.normalizeLedger({ placement: "top" }).placement, "")
+  // The sequence number of the last request a bar widget left behind is kept,
+  // so that request is not applied again; anything else is no request at all.
+  assert.strictEqual(Model.normalizeLedger({ requestSeq: 1796331726704000 }).requestSeq, 1796331726704000)
+  assert.strictEqual(Model.normalizeLedger({ requestSeq: "x" }).requestSeq, 0)
+  assert.strictEqual(Model.normalizeLedger({ requestSeq: -1 }).requestSeq, 0)
   // A goal that is not a number is not a goal: back to the default.
   assert.strictEqual(Model.normalizeLedger({ goalSeconds: -10 }).goalSeconds, 7200)
   assert.strictEqual(Model.normalizeLedger({ goalSeconds: "abc" }).goalSeconds, 7200)
