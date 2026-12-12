@@ -284,7 +284,43 @@ Item {
     if (request.goalSeconds !== undefined && request.goalSeconds !== null)
       setGoal(Number(request.goalSeconds))
     if (request.installLock === true) installLock()
+    if (request.setToday !== undefined) applySetToday(request.setToday)
     flush()
+  }
+
+  // The `screentime-set` command replaces today's record: a new total and
+  // the apps it is made of. The request file is the user's to write, so
+  // nothing in it is trusted: the total has to be a number of seconds within
+  // a day and the apps positive numbers. The reminders are set as if the day
+  // had reached the new total on its own, so the jump does not set off a
+  // burst of notifications.
+  function applySetToday(spec) {
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) return false
+    var total = Number(spec.total)
+    if (!isFinite(total) || total < 0) return false
+    total = Math.min(Math.round(total), 86400)
+    var apps = {}
+    var sum = 0
+    if (spec.apps && typeof spec.apps === "object" && !Array.isArray(spec.apps)) {
+      for (var id in spec.apps) {
+        var seconds = Number(spec.apps[id])
+        if (!isFinite(seconds) || seconds <= 0) continue
+        seconds = Math.round(seconds)
+        apps[String(id)] = seconds
+        sum += seconds
+      }
+    }
+    // The day the request was written for is the day it lands in.
+    var key = Model.dayKey(new Date())
+    var record = Model.dayRecord(ledger, key)
+    record.total = Math.max(total, sum)
+    record.apps = apps
+    record.notified = Math.max(Math.floor(record.total / Model.NOTIFY_EVERY_SECONDS),
+      record.notified, Math.floor(Number(spec.notified) || 0))
+    if (record.total >= ledger.goalSeconds) record.goalAnnounced = true
+    dirty = true
+    revision++
+    return true
   }
 
   function shellCall(method, payload) {

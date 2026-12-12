@@ -27,9 +27,10 @@ function test(name, fn) {
   }
 }
 
-// Sources the helper's functions, then runs `script` with them in scope.
-function bash(script, env) {
-  const result = spawnSync("bash", ["-c", 'source "$LIB"; ' + script], {
+// Sources the helper's functions, then runs `script` with them in scope and
+// "$@" set to `args`.
+function bash(script, env, args) {
+  const result = spawnSync("bash", ["-c", 'source "$LIB"; ' + script, "bash"].concat(args || []), {
     env: Object.assign({}, process.env, { LIB: lib }, env || {}),
     encoding: "utf8"
   })
@@ -271,6 +272,168 @@ test("the plugin folder is intact when the copy's files are all there", () => {
   assert.notStrictEqual(intact(), 0, "a symlink where the folder should be")
 })
 
+test("the lock puts the command on the user's PATH, and takes it off again", () => {
+  freshHome()
+  const plugin = path.join(scratch, "plugins", "arvex.screentime")
+  fs.mkdirSync(path.join(plugin, "bin"), { recursive: true })
+  fs.writeFileSync(path.join(plugin, "bin", "screentime-set"), "#!/bin/bash\necho the command\n", { mode: 0o755 })
+  const link = path.join(home, ".local", "bin", "screentime-set")
+  // The user and group the lock was installed for; the tests are not root.
+  const me = execFileSync("id", ["-un"], { encoding: "utf8" }).trim()
+  const group = execFileSync("id", ["-gn"], { encoding: "utf8" }).trim()
+  const linkIt = () => bash('link_command "$1" "$2" "$3" "$4"', {}, [plugin, home, me, group])
+  const unlinkIt = () => bash('unlink_command "$1" "$2"', {}, [plugin, home])
+
+  // ~/.local/bin is not there yet: the lock makes it.
+  const result = linkIt()
+  assert.strictEqual(result.status, 0, result.stderr)
+  assert.ok(fs.lstatSync(link).isSymbolicLink(), "no link was made")
+  assert.strictEqual(fs.readlinkSync(link), path.join(plugin, "bin", "screentime-set"))
+  assert.strictEqual(execFileSync(link, [], { encoding: "utf8" }), "the command\n")
+  assert.strictEqual(fs.statSync(path.dirname(link)).mode & 0o777, 0o755)
+
+  // Installing again leaves the link as it is.
+  assert.strictEqual(linkIt().status, 0)
+  assert.strictEqual(fs.readlinkSync(link), path.join(plugin, "bin", "screentime-set"))
+
+  // A plugin folder that has moved is still the plugin's link.
+  fs.rmSync(link)
+  fs.symlinkSync(path.join(scratch, "elsewhere", "arvex.screentime", "bin", "screentime-set"), link)
+  assert.strictEqual(unlinkIt().status, 0)
+  assert.ok(!fs.existsSync(link) && !fs.lstatSync(link, { throwIfNoEntry: false }), "the link was left behind")
+
+  // Without a plugin folder there is nothing to take off.
+  assert.strictEqual(bash('unlink_command "$1" "$2"', {}, ["", home]).status, 0)
+
+  // A plugin folder without the command gets no link.
+  fs.rmSync(path.join(plugin, "bin", "screentime-set"))
+  fs.rmSync(path.dirname(link), { recursive: true, force: true })
+  assert.strictEqual(linkIt().status, 0)
+  assert.ok(!fs.existsSync(link) && !fs.lstatSync(link, { throwIfNoEntry: false }))
+})
+
+test("a command of the user's own is neither replaced nor removed", () => {
+  freshHome()
+  const plugin = path.join(scratch, "plugins", "arvex.screentime")
+  fs.mkdirSync(path.join(plugin, "bin"), { recursive: true })
+  fs.writeFileSync(path.join(plugin, "bin", "screentime-set"), "#!/bin/bash\necho the command\n", { mode: 0o755 })
+  const link = path.join(home, ".local", "bin", "screentime-set")
+  fs.mkdirSync(path.dirname(link), { recursive: true })
+  const me = execFileSync("id", ["-un"], { encoding: "utf8" }).trim()
+  const group = execFileSync("id", ["-gn"], { encoding: "utf8" }).trim()
+  const linkIt = () => bash('link_command "$1" "$2" "$3" "$4"', {}, [plugin, home, me, group])
+  const unlinkIt = () => bash('unlink_command "$1" "$2"', {}, [plugin, home])
+
+  fs.writeFileSync(link, "#!/bin/bash\necho mine\n", { mode: 0o755 })
+  assert.strictEqual(linkIt().status, 0)
+  assert.strictEqual(execFileSync(link, [], { encoding: "utf8" }), "mine\n")
+  assert.strictEqual(unlinkIt().status, 0)
+  assert.strictEqual(execFileSync(link, [], { encoding: "utf8" }), "mine\n")
+
+  fs.rmSync(link)
+  fs.symlinkSync("/bin/true", link)
+  assert.strictEqual(linkIt().status, 0)
+  assert.strictEqual(fs.readlinkSync(link), "/bin/true")
+  assert.strictEqual(unlinkIt().status, 0)
+  assert.strictEqual(fs.readlinkSync(link), "/bin/true")
+})
+
+test("set-day replaces one day in the root-owned copy, and nothing else", () => {
+  freshHome()
+  const state = path.join(scratch, "state")
+  const mirror = path.join(state, "ledger.json")
+  fs.mkdirSync(state, { recursive: true })
+  const days = {
+    "2026-12-02": { total: 900, apps: { firefox: 900 }, notified: 0, goalAnnounced: false },
+    "2026-12-03": { total: 3600, apps: { firefox: 3600 }, notified: 2, goalAnnounced: false }
+  }
+  writeJson(mirror, { version: 1, goalSeconds: 7200, requestSeq: 5, days: days })
+  const set = (day, record, file) => bash(
+    'MIRROR="$TEST_MIRROR" STATE_DIR="$TEST_STATE" HOME="$TEST_HOME" set_day_record "$1" "$2"',
+    { TEST_MIRROR: file || mirror, TEST_STATE: state, TEST_HOME: home }, [day, JSON.stringify(record)])
+
+  const record = { total: 8100, apps: { firefox: 6000, code: 2100 }, notified: 4, goalAnnounced: true }
+  const result = set("2026-12-03", record)
+  assert.strictEqual(result.status, 0, result.stderr)
+  const after = readJson(mirror)
+  assert.deepStrictEqual(after.days["2026-12-03"], record, "the day is replaced")
+  assert.deepStrictEqual(after.days["2026-12-02"], days["2026-12-02"], "the other days are left alone")
+  assert.strictEqual(after.requestSeq, 5)
+  assert.strictEqual(after.goalSeconds, 7200)
+  assert.strictEqual(fs.statSync(mirror).mode & 0o777, 0o644)
+
+  const empty = { total: 0, apps: {}, notified: 0, goalAnnounced: false }
+  assert.strictEqual(set("2026-12-04", empty).status, 0, "a day that was not there is added")
+  assert.deepStrictEqual(readJson(mirror).days["2026-12-04"], empty)
+})
+
+test("set-day refuses anything that is not a day of screen time", () => {
+  freshHome()
+  const state = path.join(scratch, "state")
+  const mirror = path.join(state, "ledger.json")
+  fs.mkdirSync(state, { recursive: true })
+  writeJson(mirror, { version: 1, days: { "2026-12-03": { total: 3600, apps: { firefox: 3600 } } } })
+  const before = readJson(mirror)
+  const set = (day, record) => bash(
+    'MIRROR="$TEST_MIRROR" STATE_DIR="$TEST_STATE" HOME="$TEST_HOME" set_day_record "$1" "$2"',
+    { TEST_MIRROR: mirror, TEST_STATE: state, TEST_HOME: home }, [day, record])
+
+  const good = { total: 8100, apps: { firefox: 6000, code: 2100 }, notified: 4, goalAnnounced: true }
+  const day = (changes) => JSON.stringify(Object.assign({}, good, changes))
+  const bad = [
+    "{}", "[]", "null", "5", "{not json", "",
+    day({ apps: { firefox: 6000 } }),                    // the apps do not add up to the total
+    day({ total: -1, apps: {} }),
+    day({ total: 86401, apps: { firefox: 86401 } }),     // more than a day has
+    day({ total: 10.5, apps: { firefox: 10.5 } }),
+    day({ total: 10, apps: { firefox: -10 } }),
+    day({ total: 10, apps: { firefox: "10" } }),
+    day({ total: 10, apps: [] }),
+    day({ notified: -1 }),
+    day({ notified: 0.5 }),
+    day({ goalAnnounced: "no" }),
+    JSON.stringify({ total: 10, apps: { firefox: 10 }, notified: 0 }),
+    day({ extra: 1 })
+  ]
+  for (const record of bad) {
+    const result = set("2026-12-03", record)
+    assert.notStrictEqual(result.status, 0, "accepted " + record)
+    assert.ok(/^omarchy-screentime-lock: set-day:/.test(result.stderr), result.stderr)
+  }
+  const goodJson = JSON.stringify(good)
+  for (const key of ["today", "2026-12-3", "", "2026-12-03; rm -rf /", "$(date)", "2026-12-03 extra", "2026/12/03"]) {
+    const result = set(key, goodJson)
+    assert.notStrictEqual(result.status, 0, "accepted the day " + JSON.stringify(key))
+  }
+  assert.deepStrictEqual(readJson(mirror), before, "nothing was written")
+})
+
+test("set-day starts the copy from the user's ledger when there is none", () => {
+  freshHome()
+  const state = path.join(scratch, "state")
+  const mirror = path.join(state, "ledger.json")
+  fs.mkdirSync(state, { recursive: true })
+  writeJson(ledger, { version: 1, goalSeconds: 7200, days: { "2026-12-02": { total: 900, apps: { firefox: 900 } } } })
+  fs.rmSync(mirror, { force: true })
+  const set = () => bash('MIRROR="$TEST_MIRROR" STATE_DIR="$TEST_STATE" HOME="$TEST_HOME" set_day_record "$1" "$2"',
+    { TEST_MIRROR: mirror, TEST_STATE: state, TEST_HOME: home },
+    ["2026-12-03", JSON.stringify({ total: 60, apps: { firefox: 60 }, notified: 0, goalAnnounced: false })])
+
+  const result = set()
+  assert.strictEqual(result.status, 0, result.stderr)
+  const after = readJson(mirror)
+  assert.strictEqual(after.days["2026-12-03"].total, 60)
+  assert.strictEqual(after.days["2026-12-02"].total, 900, "the rest of the ledger came along")
+
+  // No ledger anywhere: there is nothing to update.
+  freshHome()
+  fs.rmSync(mirror)
+  const none = set()
+  assert.notStrictEqual(none.status, 0)
+  assert.ok(/no ledger/.test(none.stderr), none.stderr)
+  assert.ok(!fs.existsSync(mirror))
+})
+
 test("is_ledger accepts a ledger and nothing else", () => {
   const good = path.join(scratch, "good.json")
   writeJson(good, { version: 1, days: {} })
@@ -286,7 +449,7 @@ test("the root-only commands refuse to run as an ordinary user", () => {
     console.log("     (skipped: running as root)")
     return
   }
-  for (const command of ["install", "uninstall", "guard"]) {
+  for (const command of ["install", "uninstall", "guard", "set-day"]) {
     const result = spawnSync("bash", [helperPath, command], { encoding: "utf8" })
     assert.notStrictEqual(result.status, 0, command + " ran without root")
     assert.ok(/must run as root/.test(result.stderr), command + ": " + result.stderr)

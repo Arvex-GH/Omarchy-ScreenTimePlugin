@@ -4,11 +4,18 @@
 #
 #   install [<plugin-dir> [<user> [<home> [<omarchy-path>]]]]
 #       Put the lock in place: keep a root-owned copy of the plugin, mark the
-#       installed files immutable, and enable the guard timer.
+#       installed files immutable, enable the guard timer, and put the
+#       plugin's terminal command on the user's PATH.
 #   uninstall
-#       Take the lock off again. The plugin and its data stay where they are.
+#       Take the lock off again. The plugin and its data stay where they are;
+#       the command goes off the user's PATH.
 #   guard
 #       One restore pass. The systemd timer runs this every minute.
+#   set-day <day> <record-json>
+#       Replace one day in the root-owned copy of the ledger. The command
+#       that sets today's time uses it, so that a day it lowers is not put
+#       back by the guard. It is root for the same reason the guard is: the
+#       copy is what an ordinary user cannot change.
 #   status
 #       Print "locked" or "unlocked".
 #
@@ -70,6 +77,19 @@ JQ_LEDGER_OK='
   | length == 0
 '
 
+# The shape of one day as the command writes it: a total in whole seconds
+# within a day, the apps that add up to it, and where the reminders stand.
+JQ_DAY_RECORD='
+  type == "object"
+  and ((keys | sort) == ["apps", "goalAnnounced", "notified", "total"])
+  and (.total | type == "number" and . >= 0 and . <= 86400 and . == floor)
+  and (.apps | type == "object")
+  and (.apps | to_entries | all(.value | type == "number" and . >= 0 and . == floor))
+  and (((.apps | to_entries | map(.value) | add) // 0) == .total)
+  and (.notified | type == "number" and . >= 0 and . == floor)
+  and (.goalAnnounced | type == "boolean")
+'
+
 say() { printf '%s\n' "$*"; }
 die() { printf 'omarchy-screentime-lock: %s\n' "$*" >&2; exit 1; }
 log() { logger -t "$UNIT" -- "$*" 2>/dev/null || true; }
@@ -105,6 +125,39 @@ load_config() {
 }
 
 # ------------------------------------------------------------------ install
+
+# Puts `screentime-set` on the user's PATH: Omarchy's shell setup appends
+# ~/.local/bin to PATH, so a link there is enough. A link rather than a copy,
+# so that it is always the installed plugin's command. A file that is already
+# there is not the lock's to replace. Never fatal: the lock matters, this is
+# a convenience.
+link_command() {
+  local plugin_dir=$1 home=$2 user=$3 group=$4
+  local dir=$home/.local/bin
+  local link=$dir/screentime-set
+  # An older plugin folder has no command to link to.
+  [[ -f $plugin_dir/bin/screentime-set ]] || return 0
+  [[ -e $link || -L $link ]] && return 0
+  if [[ ! -d $dir ]] && ! install -d -o "$user" -g "$group" -m 0755 -- "$dir" 2>/dev/null; then
+    log "could not create $dir; screentime-set is not on the PATH"
+    return 0
+  fi
+  if ln -s -- "$plugin_dir/bin/screentime-set" "$link" 2>/dev/null; then
+    chown -h -- "$user:$group" "$link" 2>/dev/null || true
+  else
+    log "could not link $link; screentime-set is not on the PATH"
+  fi
+}
+
+# Takes the command off the PATH again, if the link is still the one the lock
+# put there. Anything else with that name is the user's.
+unlink_command() {
+  local plugin_dir=$1 home=$2
+  local link=$home/.local/bin/screentime-set
+  [[ -n $plugin_dir && -L $link ]] || return 0
+  [[ $(readlink -- "$link" 2>/dev/null || true) == */$PLUGIN_ID/bin/screentime-set ]] || return 0
+  rm -f -- "$link"
+}
 
 cmd_install() {
   (( EUID == 0 )) || die "install must run as root: sudo $0 install $*"
@@ -163,6 +216,9 @@ cmd_install() {
   find "$MASTER_DIR" -type d -exec chmod 0755 {} +
   find "$MASTER_DIR" -type f -exec chmod 0644 {} +
   chmod 0755 "$MASTER_DIR/lock/omarchy-screentime-lock"
+  # The command in bin/ is part of the plugin, and has to stay runnable in
+  # the copy the guard restores from.
+  find "$MASTER_DIR/bin" -maxdepth 1 -type f -exec chmod 0755 {} + 2>/dev/null || true
 
   install -o root -g root -m 0755 "$MASTER_DIR/lock/omarchy-screentime-lock" "$SELF.new"
   mv -f -- "$SELF.new" "$SELF"
@@ -181,6 +237,7 @@ cmd_install() {
   systemctl daemon-reload
   systemctl enable --now "$UNIT.timer"
   protect "$plugin_dir"
+  link_command "$plugin_dir" "$home" "$user" "$group"
 
   say "Screen Time is locked in."
   say "Take the lock off with: sudo $SELF uninstall"
@@ -201,7 +258,10 @@ cmd_uninstall() {
   rm -f -- "$UNIT_DIR/$UNIT.service" "$UNIT_DIR/$UNIT.timer"
   systemctl daemon-reload >/dev/null 2>&1 || true
 
-  if [[ -n ${PLUGIN_DIR:-} ]]; then unprotect "$PLUGIN_DIR"; fi
+  if [[ -n ${PLUGIN_DIR:-} ]]; then
+    unprotect "$PLUGIN_DIR"
+    unlink_command "$PLUGIN_DIR" "${HOME:-}"
+  fi
   if [[ -d $STATE_DIR ]]; then
     unprotect "$STATE_DIR"
     rm -rf -- "$STATE_DIR"
@@ -444,6 +504,45 @@ cmd_guard() {
   revive_shell
 }
 
+# ------------------------------------------------------------------ set-day
+
+# Replaces one day in the root-owned copy of the ledger. The record is the
+# JSON the command made up for it; anything that is not a day of screen time
+# is refused, and the other days are left as they are.
+set_day_record() {
+  local day=$1 record=$2 file tmp
+  [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "set-day: not a day: $day"
+  # jq reads nothing from an empty input and still succeeds, so that is
+  # refused here rather than left to it.
+  [[ -n $record ]] && printf '%s' "$record" | jq -e "$JQ_DAY_RECORD" >/dev/null 2>&1 \
+    || die "set-day: the record is not a day of screen time"
+
+  file=$HOME/.local/state/omarchy/screentime/ledger.json
+  if [[ ! -f $MIRROR ]] || ! is_ledger "$MIRROR"; then
+    is_ledger "$file" || die "set-day: there is no ledger to update"
+    mirror_ledger "$file"
+  fi
+
+  tmp=$(mktemp "$STATE_DIR/.ledger.XXXXXX")
+  if ! jq --arg day "$day" --argjson record "$record" '
+        .days = (if (.days | type) == "object" then .days else {} end)
+        | .days[$day] = $record
+      ' "$MIRROR" >"$tmp"; then
+    rm -f -- "$tmp"
+    die "set-day: could not write the ledger copy"
+  fi
+  chmod 0644 -- "$tmp"
+  mv -f -- "$tmp" "$MIRROR"
+}
+
+cmd_set_day() {
+  (( EUID == 0 )) || die "set-day must run as root: sudo $SELF set-day $*"
+  load_config
+  (( $# == 2 )) || die "usage: $SELF set-day <day> <record-json>"
+  set_day_record "$1" "$2"
+  say ok
+}
+
 # ------------------------------------------------------------------- status
 
 cmd_status() {
@@ -462,6 +561,7 @@ Usage: omarchy-screentime-lock <command>
   install [<plugin-dir> [<user> [<home> [<omarchy-path>]]]]   lock the plugin in (root)
   uninstall                                                   take the lock off (root)
   guard                                                       one restore pass (root)
+  set-day <day> <record-json>                                 replace a day in the ledger copy (root)
   status                                                      print locked or unlocked
 USAGE
 }
@@ -470,6 +570,7 @@ case ${1:-} in
   install) shift; cmd_install "$@" ;;
   uninstall) cmd_uninstall ;;
   guard) cmd_guard ;;
+  set-day) shift; cmd_set_day "$@" ;;
   status) cmd_status ;;
   -h | --help | help) usage ;;
   *) usage >&2; exit 1 ;;

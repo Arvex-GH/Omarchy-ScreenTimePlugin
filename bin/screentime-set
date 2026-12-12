@@ -1,0 +1,324 @@
+#!/bin/bash
+
+# screentime-set — set today's screen time to a number of minutes.
+#
+#   screentime-set <minutes>
+#
+# Today's record in the ledger is replaced by a total of <minutes> and a
+# per-app breakdown made up to go with it: the apps the day was really spent
+# in stay the ones used most, with new times that add up to the total. The
+# tracker keeps counting from there.
+#
+# The tracker is told through the request file it already reads, so the
+# running shell and its card follow within a second. With the lock in place
+# the root-owned copy of the ledger has to change as well, or the guard would
+# put the old times back within a minute; that part asks for a password.
+
+set -euo pipefail
+
+PLUGIN_ID=arvex.screentime
+HELPER=/usr/local/bin/omarchy-screentime-lock
+DATA_DIR=$HOME/.local/state/omarchy/screentime
+LEDGER=$DATA_DIR/ledger.json
+REQUEST=$DATA_DIR/request.json
+DAY_SECONDS=86400
+NOTIFY_EVERY=1800
+DEFAULT_GOAL=7200
+# How long to wait for the tracker to take the request, in tenths of a second.
+WAIT_TENTHS=${SCREENTIME_SET_WAIT:-50}
+
+# Window classes of applications a day is most often spent in. When the
+# ledger has nothing to go on, the ones this machine has are used first.
+WELL_KNOWN=(
+  firefox chromium chromium-browser google-chrome brave-browser microsoft-edge zen epiphany
+  kitty Alacritty foot org.wezfurlong.wezterm ghostty com.mitchellh.ghostty
+  code zed sublime_text
+  discord slack element signal telegram-desktop Telegram mattermost
+  Spotify spotify mpv vlc obsidian logseq thunderbird
+  thunar nautilus org.gnome.Nautilus org.kde.dolphin dolphin
+  zathura okular evince org.gnome.Evince feh gimp inkscape blender libreoffice soffice
+  obs obs-studio steam lutris Heroic prismlauncher
+)
+
+# Desktop entries that are plumbing rather than something a day is spent in.
+JUNK_RE='(^|[./_-])(portal|impl|mime|cache|helper|daemon|agent|settings|preferences|config|setup|install|uninstall|zenity|xdg|dbus|polkit|gcr|kwallet|keyring|at-spi|orca|freedesktop|gnome-shell|ksmserver)([./_-]|$)'
+
+# Makes the day that goes with a total.
+#
+#   $total  seconds to hand out (an integer)
+#   $tmpl   object of app id -> seconds: what the day was really spent in,
+#           which fixes the ranking. May be empty.
+#   $pick   array of app ids to use when $tmpl is empty
+#   $goal   the daily goal in seconds
+#   $seed   integer 1..2147483646; the same seed gives the same day
+#   $every  seconds between reminders
+#
+# A day of 0 has no apps. Otherwise the ranking comes from $tmpl, or from
+# $pick when there is none; every app's share is moved around a little, the
+# times are left in whole seconds that do not all end on a minute, and the
+# largest app absorbs what is left so that they add up to $total exactly.
+JQ_INVENT='
+  # A small generator, so that the same seed gives the same day.
+  def rands($n):
+    ( reduce range($n) as $i ({ s: $seed, out: [] };
+        .s = ((.s * 48271) % 2147483647) | .out += [.s / 2147483647])
+      | .out );
+
+  (if ($tmpl | length) > 0
+   then ($tmpl | to_entries | sort_by(-.value, .key) | map(.key))
+   else $pick end) as $ids
+  | if $total <= 0 then
+      { total: 0, apps: {}, notified: 0, goalAnnounced: false }
+    elif ($ids | length) == 0 then
+      { total: $total, apps: {},
+        notified: (($total / $every) | floor), goalAnnounced: ($total >= $goal) }
+    else
+      ($ids | length) as $n
+    # A short day has few apps in it.
+    | (if $total < 20 then 1
+       elif ($tmpl | length) > 0 then ([$n, ($total / 120 | floor)] | min)
+       else ([$n, ($total / 240 | floor), 6] | min) end) as $want
+    | (if $want < 1 then 1 else $want end) as $k
+    | $ids[0:$k] as $keep
+    | rands(2 * $k + 2) as $r
+    # The shares, largest first. With a ranking to keep, they are the real
+    # ones moved up or down by as much as 30%; without one, each app takes
+    # about half of what the one before it did.
+    | (if ($tmpl | length) > 0
+       then [ range($k) as $i | $tmpl[$keep[$i]] * (0.7 + 0.6 * $r[$i]) ] | sort | reverse
+       else reduce range($k) as $i ([1]; . + [ .[-1] * (0.45 + 0.25 * $r[$i]) ]) | .[1:]
+       end) as $w
+    | ($w | add) as $sum
+    | (if $k == 1 then [$total]
+       else
+         [ range($k) as $i
+           | (($total * $w[$i] / $sum) | floor) as $base
+           | [ $base + ((($r[$k + $i] * 41) | floor) - 20), 1 ] | max ]
+         | .[0] += ($total - add)
+       end) as $s
+    # The ranking holds for the finished times as well: the app that was used
+    # most keeps the largest share, and so on down.
+    | ($s | sort | reverse) as $s
+    | ([ range($k) as $i | { key: $keep[$i], value: $s[$i] } ] | from_entries) as $apps
+    | { total: $total, apps: $apps,
+        notified: (($total / $every) | floor), goalAnnounced: ($total >= $goal) }
+    end
+'
+
+# "1h 23m", the way the plugin writes durations.
+JQ_DUR='
+  def dur:
+    (. / 60 | floor) as $m
+    | ($m / 60 | floor) as $h
+    | ($m % 60) as $r
+    | if $h > 0 and $r > 0 then "\($h)h \($r)m"
+      elif $h > 0 then "\($h)h"
+      else "\($r)m" end;
+'
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'screentime-set: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<USAGE
+Usage: screentime-set <minutes>
+
+Sets today's screen time to <minutes> and makes up the per-app times that go
+with it: the apps that were used most stay the ones used most. The tracker
+keeps counting from the new total.
+
+  screentime-set 135     today becomes 2h 15m
+  screentime-set 0       today is emptied
+
+With the lock in place, its root-owned copy of the ledger has to change too,
+so this asks for a password.
+USAGE
+}
+
+emit() { if (( $# > 0 )); then printf '%s\n' "$@"; fi; }
+
+# Window classes of the applications installed on this machine: the
+# StartupWMClass of a desktop entry, or the entry's own name without .desktop.
+installed_apps() {
+  local dir file id
+  for dir in "$HOME/.local/share/applications" /usr/local/share/applications /usr/share/applications; do
+    [[ -d $dir ]] || continue
+    for file in "$dir"/*.desktop; do
+      [[ -f $file ]] || continue
+      id=$(sed -n '/^StartupWMClass=/{s/^StartupWMClass=//;s/[[:space:]]*$//;p;q;}' "$file" 2>/dev/null || true)
+      [[ -n $id ]] || id=$(basename -- "$file" .desktop)
+      printf '%s\n' "$id"
+    done
+  done | sort -u
+}
+
+# The apps to invent a day for when the ledger has nothing to go on: what
+# this machine has, well-known ones first, in no particular order.
+pick_apps() {
+  local -a installed=() preferred=() others=()
+  local -A known=()
+  local id
+  for id in "${WELL_KNOWN[@]}"; do known[$id]=1; done
+  while IFS= read -r id; do
+    [[ -n $id ]] || continue
+    installed+=("$id")
+  done < <(installed_apps | grep -vE "$JUNK_RE" || true)
+  if (( ${#installed[@]} == 0 )); then
+    emit "${WELL_KNOWN[@]:0:8}"
+    return 0
+  fi
+  for id in "${installed[@]}"; do
+    if [[ $id =~ ^[A-Za-z0-9._-]+$ ]] && [[ -n ${known[$id]+x} ]]; then
+      preferred+=("$id")
+    else
+      others+=("$id")
+    fi
+  done
+  # Each group in no particular order, the well-known ones first.
+  shuffle() { if command -v shuf >/dev/null 2>&1; then shuf; else cat; fi; }
+  { emit ${preferred[@]+"${preferred[@]}"} | shuffle; emit ${others[@]+"${others[@]}"} | shuffle; } \
+    | sed -n '1,8p'
+}
+
+# The day that goes with a total. See JQ_INVENT for the arguments.
+invent_day() {
+  jq -n -c --argjson total "$1" --argjson tmpl "$2" --argjson pick "$3" \
+    --argjson goal "$4" --argjson seed "$5" --argjson every "$NOTIFY_EVERY" "$JQ_INVENT"
+}
+
+# The lock is in place when its helper is installed and its timer is running.
+lock_installed() {
+  [[ -x $HELPER ]] || return 1
+  [[ $("$HELPER" status 2>/dev/null || true) == locked ]]
+}
+
+run_root() {
+  if command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  elif command -v pkexec >/dev/null 2>&1; then
+    pkexec "$@"
+  else
+    die "root is needed to change the lock's copy of the ledger; run: sudo $HELPER set-day <day> <record>"
+  fi
+}
+
+shell_running() {
+  command -v pgrep >/dev/null 2>&1 || return 0
+  local uid
+  uid=$(id -u)
+  pgrep -u "$uid" -x quickshell >/dev/null 2>&1 || pgrep -u "$uid" -x qs >/dev/null 2>&1
+}
+
+# No tracker to take the request: write the ledger file itself.
+write_ledger() {
+  local day=$1 record=$2 seq=$3 ledger=$4 tmp
+  tmp=$(mktemp "$DATA_DIR/.ledger.XXXXXX")
+  jq -c --arg day "$day" --argjson day_rec "$record" --argjson seq "$seq" '
+      .version = (if (.version | type) == "number" then .version else 1 end)
+      | .goalSeconds = (if (.goalSeconds | type) == "number" then .goalSeconds else 7200 end)
+      | .placement = (if (.placement | type) == "string" then .placement else "" end)
+      | .setupDone = (.setupDone == true)
+      | .days = (if (.days | type) == "object" then .days else {} end)
+      | .days[$day] = $day_rec
+      | .requestSeq = $seq
+    ' <<<"$ledger" >"$tmp"
+  chmod 0600 -- "$tmp"
+  mv -f -- "$tmp" "$LEDGER"
+}
+
+main() {
+  (( $# == 1 )) || { usage >&2; exit 2; }
+  local minutes=$1 total today ledger template goal last now_ms seq pick seed record pretty tmp
+  local applied=0 waited=0
+
+  [[ $minutes =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "not a number of minutes: $minutes"
+  (( EUID != 0 )) || die "run this as yourself; it asks for a password only when the lock is in place"
+
+  total=$(jq -n --arg m "$minutes" '($m | tonumber) * 60 | floor')
+  (( total <= DAY_SECONDS )) || die "$minutes minutes is more than a day has"
+
+  today=$(date +%F)
+  ledger='{}'
+  if [[ -f $LEDGER ]] && ledger=$(jq -c '.' "$LEDGER" 2>/dev/null); then :; else ledger='{}'; fi
+
+  # What the day was spent in fixes the ranking: today's apps, or, before the
+  # first app of the day, the last day that had any.
+  template=$(jq -c --arg day "$today" '
+    if ((.days[$day].apps // {}) | to_entries | any(.value > 0)) then
+      (.days[$day].apps // {}) | with_entries(select(.value > 0))
+    else
+      [ (.days // {}) | to_entries[]
+        | select(.key < $day)
+        | select((.value.apps // {}) | to_entries | any(.value > 0)) ]
+      | sort_by(.key) | last | (.value.apps // {}) | with_entries(select(.value > 0))
+    end' <<<"$ledger")
+  goal=$(jq -r 'if (.goalSeconds | type) == "number" then .goalSeconds else 7200 end' <<<"$ledger")
+  last=$(jq -r 'if (.requestSeq | type) == "number" then .requestSeq else 0 end' <<<"$ledger")
+
+  # A request is applied once, and only if it is newer than the last one.
+  now_ms=$(date +%s%3N 2>/dev/null || true)
+  [[ $now_ms =~ ^[0-9]+$ ]] || now_ms=$(( $(date +%s) * 1000 ))
+  seq=$(jq -n -r --argjson now "$now_ms" --argjson last "$last" \
+    '[$now * 1000, ($last | floor) + 1] | max')
+
+  pick='[]'
+  if [[ $template == '{}' ]]; then
+    pick=$(pick_apps | jq -R -s -c 'split("\n") | map(select(. != ""))')
+    [[ $pick != '[]' ]] || die "no applications to make up a breakdown from"
+  fi
+  seed=$(( ((RANDOM << 15) | RANDOM) % 2147483646 + 1 ))
+  record=$(invent_day "$total" "$template" "$pick" "$goal" "$seed")
+
+  # Keep what was there before.
+  if [[ -f $LEDGER ]]; then cp -p -- "$LEDGER" "$LEDGER.bak"; fi
+
+  # The guard would put a lowered day back, so the lock's copy goes first.
+  if lock_installed; then
+    grep -q 'set-day)' "$HELPER" 2>/dev/null \
+      || die "the installed lock helper is too old for this; take the lock off, update the plugin, lock it again"
+    say "The lock is in place: its copy of the ledger has to change too."
+    if ! run_root "$HELPER" set-day "$today" "$record"; then
+      die "the lock's copy of the ledger was not changed; nothing was set"
+    fi
+  fi
+
+  # Tell the tracker. It applies the request on its next tick and writes the
+  # ledger, so wait for the file to show it.
+  mkdir -p -- "$DATA_DIR"
+  tmp=$(mktemp "$DATA_DIR/.request.XXXXXX")
+  jq -n -c --argjson seq "$seq" --argjson day "$record" '{ seq: $seq, setToday: $day }' >"$tmp"
+  chmod 0600 -- "$tmp"
+  mv -f -- "$tmp" "$REQUEST"
+
+  while (( waited < WAIT_TENTHS )); do
+    if [[ -f $LEDGER ]] && jq -e --argjson seq "$seq" --arg day "$today" --argjson total "$total" '
+        .requestSeq == $seq and (((.days[$day].total // -1) - $total) | . >= 0 and . < 60)
+      ' "$LEDGER" >/dev/null 2>&1; then
+      applied=1
+      break
+    fi
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+
+  pretty=$(jq -r "$JQ_DUR"'.total | dur' <<<"$record")
+  if (( applied )); then
+    say "Today ($today) is now $pretty."
+  elif ! shell_running; then
+    write_ledger "$today" "$record" "$seq" "$ledger"
+    say "The tracker is not running, so the ledger file was written directly."
+    say "Today ($today) is now $pretty."
+  else
+    die "the running shell did not take the request; the plugin is not loaded there, or the installed copy is out of date"
+  fi
+
+  jq -r "$JQ_DUR"'
+    .apps | to_entries | sort_by(-.value, .key) | .[]
+    | "  \(.key | gsub("\t"; " ") | .[0:24])\t\(.value | dur)"' <<<"$record"
+  (( total > 0 )) || say "  (no apps)"
+}
+
+case ${1:-} in
+  -h | --help | help) usage ;;
+  *) main "$@" ;;
+esac
