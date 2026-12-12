@@ -188,6 +188,30 @@ test("the card works when the bar's shell has no tracker to give", () => {
     "requestFile is not set up to re-read on demand")
 })
 
+test("the command's request replaces today's record in the tracker", () => {
+  const service = read("Service.qml")
+  const command = read("bin/screentime-set")
+  const helper = read("lock/omarchy-screentime-lock")
+
+  const poll = blockAt(service, service.indexOf("function pollRequest()"))
+  assert.ok(poll.includes("applySetToday(request.setToday)"), "pollRequest() ignores setToday")
+  const apply = blockAt(service, service.indexOf("function applySetToday("))
+  for (const line of ["isFinite(total)", "86400", "Model.dayKey(new Date())", "Model.dayRecord(ledger, key)",
+    "record.notified", "record.goalAnnounced"]) {
+    assert.ok(apply.includes(line), "applySetToday() is missing: " + line)
+  }
+
+  // The command reaches the tracker through the request file it already
+  // reads, and the lock's copy of the ledger through the root helper. It
+  // never writes that copy itself.
+  assert.ok(command.includes("setToday"), "the command sends no setToday request")
+  assert.ok(command.includes('"$REQUEST"'), "the command does not write the request file")
+  assert.ok(command.includes('run_root "$HELPER" set-day'), "the command does not use the lock helper")
+  assert.ok(!command.includes("/var/lib/omarchy-screentime"), "the command touches the lock's copy itself")
+  assert.ok(helper.includes("set-day) shift; cmd_set_day"), "the lock helper has no set-day command")
+  assert.ok(helper.includes("find \"$MASTER_DIR/bin\""), "the command is not kept runnable in the lock's copy")
+})
+
 test("the manifest names files that exist", () => {
   const manifest = JSON.parse(read("manifest.json"))
   assert.strictEqual(manifest.schemaVersion, 1)
